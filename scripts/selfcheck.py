@@ -21,8 +21,10 @@ import tempfile
 
 from clockwatch.config import Config
 from clockwatch.monitor import (
-    KIND_REESTABLISHED, KIND_INSUFFICIENT, evaluate, make_sample, take_sample,
+    KIND_REESTABLISHED, KIND_INSUFFICIENT, KIND_NORMAL, evaluate, make_sample,
+    take_sample,
 )
+from clockwatch.pipeline import KIND_DISCARDED
 from clockwatch.replay import replay_reboot, replay_stall
 from clockwatch.sampler import Sampler
 from clockwatch.store import Store
@@ -90,6 +92,84 @@ def main() -> int:
           d.kind == KIND_REESTABLISHED and d.reset_reason == "host_reboot",
           d.message)
 
+    # 4c. two-route interleaving: late old same-boot readings ----------------
+    # Shared atomic pipeline via Sampler.run_once(sample=...) -- the same
+    # entry the standalone sampler loop and the web "立即采样" button use.
+    itmp = tempfile.mkdtemp(prefix="clockwatch-interleave-")
+    idb = os.path.join(itmp, "interleave.sqlite3")
+    ist = Store(idb)
+    ism = Sampler(ist, T)
+
+    b0 = make_sample("boot-X", 1_000_000_000, 1_000_000_080, EPOCH, "base")
+    r0 = ism.run_once(b0)
+    check("interleave: first sample establishes baseline",
+          r0["kind"] == KIND_REESTABLISHED and r0["sample_id"] == 1,
+          r0["message"])
+
+    # Later-starting N has a 300 ms read width and is centred on the
+    # threshold -> insufficient; its baseline stays B0.
+    n_later = make_sample("boot-X", 2_000_000_000, 2_300_000_000,
+                          EPOCH + T, "live")
+    rn = ism.run_once(n_later)
+    check("interleave: later wide sample is insufficient, baseline kept",
+          rn["kind"] == KIND_INSUFFICIENT
+          and rn["baseline_sample_id"] == r0["sample_id"]
+          and ist.get_baseline_sample_id() == r0["sample_id"],
+          rn["message"])
+
+    # O started earlier than N (t1=1.5 s) but is ingested afterwards.
+    o_old = make_sample("boot-X", 1_500_000_000, 1_500_000_080, EPOCH, "live")
+    ro = ism.run_once(o_old)
+    check("interleave: late old sample discarded (even though newer was "
+          "insufficient)",
+          ro["discarded"] is True and ro["kind"] == KIND_DISCARDED
+          and ro["superseded_by_sample_id"] == rn["sample_id"],
+          ro["discard_reason"] or ro["message"])
+    check("interleave: discard leaves baseline and sample table intact",
+          ist.get_baseline_sample_id() == r0["sample_id"]
+          and all(s.t1_ns != o_old.t1_ns for s in ist.recent_samples(100))
+          and len(ist.recent_discards()) == 1,
+          f"baseline_id={ist.get_baseline_sample_id()}")
+
+    # A conclusive newer sample moves the baseline; an even older late
+    # arrival must still be discarded instead of becoming a fake reboot.
+    idb2 = os.path.join(itmp, "false-reboot.sqlite3")
+    st2i = Store(idb2)
+    sm2 = Sampler(st2i, T)
+    sm2.run_once(make_sample("boot-Y", 1_000_000_000, 1_000_000_080, EPOCH, "base"))
+    n_new = make_sample("boot-Y", 2_000_000_000, 2_000_000_080,
+                         EPOCH + 5_000_000, "live")
+    rn2 = sm2.run_once(n_new)
+    o_late = make_sample("boot-Y", 1_500_000_000, 1_500_000_080,
+                         EPOCH + 5_000_000, "live")
+    ro2 = sm2.run_once(o_late)
+    check("interleave: older late read after baseline move is not a reboot",
+          rn2["kind"] == KIND_NORMAL
+          and ro2["discarded"] is True and ro2["kind"] == KIND_DISCARDED
+          and st2i.get_baseline_sample_id() == rn2["sample_id"],
+          ro2["discard_reason"] or ro2["message"])
+
+    # A genuine new boot_id still rebuilds through the same pipeline.
+    rnb = ism.run_once(
+        make_sample("boot-NEW", 12_000_000_000, 12_000_000_060, EPOCH, "live"))
+    check("interleave: new boot_id still re-establishes baseline",
+          rnb["kind"] == KIND_REESTABLISHED
+          and rnb["baseline_sample_id"] == r0["sample_id"]
+          and ist.get_baseline_sample_id() == rnb["sample_id"],
+          rnb["message"])
+
+    # Every evaluation link must reproduce its stored change interval.
+    link_ok = True
+    for ev in ist.recent_evaluations(limit=100):
+        cur = ist.get_sample(ev["sample_id"])
+        base = ist.get_sample(ev["baseline_id"]) if ev["baseline_id"] else None
+        if ev["change_lo_ns"] is not None and cur and base:
+            if (ev["change_lo_ns"], ev["change_hi_ns"]) != (
+                    cur.lo_ns - base.hi_ns, cur.hi_ns - base.lo_ns):
+                link_ok = False
+    check("interleave: all evaluation records match their two linked samples",
+          link_ok)
+
     # 5. web page + replay endpoint ------------------------------------------
     app = create_app(Config(db_path=db), start_sampler=False)
     client = app.test_client()
@@ -100,6 +180,33 @@ def main() -> int:
     check("replay endpoint reports kept baseline",
           body["baseline_action"] == "kept" and body["persisted"] is False,
           body["message"])
+
+    # 5b. a discarded manual sample must surface its reason on the page ------
+    import clockwatch.sampler as sampler_mod
+    from clockwatch.pipeline import ingest_sample
+
+    wstore = app.config["CLOCKWATCH_STORE"]
+    page_boot = "boot-PAGE-INTERLEAVE"
+    ingest_sample(wstore, make_sample(page_boot, 5_000_000_000,
+                                       5_000_000_080, EPOCH, "seed"), T)
+    later_page = ingest_sample(wstore, make_sample(page_boot, 6_000_000_000,
+                                                   6_000_000_080, EPOCH, "seed"), T)
+    old_page = make_sample(page_boot, 5_500_000_000, 5_500_000_080, EPOCH, "live")
+    orig_take = sampler_mod.take_sample
+    sampler_mod.take_sample = lambda source="live": old_page
+    try:
+        dr = client.post("/api/sample").get_json()
+        page_after = client.get("/").data.decode()
+    finally:
+        sampler_mod.take_sample = orig_take
+    check("web: discarded manual sample returns reason and page banner",
+          dr.get("discarded") is True and dr.get("kind") == KIND_DISCARDED
+          and "迟到的旧样本" in (dr.get("discard_reason") or "")
+          and "manual-notice" in page_after
+          and "notice-discarded" in page_after
+          and "迟到的旧样本已舍弃" in page_after
+          and f"#{later_page.sample_id}" in page_after,
+          dr.get("discard_reason", ""))
 
     failed = [n for n, ok, _ in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")

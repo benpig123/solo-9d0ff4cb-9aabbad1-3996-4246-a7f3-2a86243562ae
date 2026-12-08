@@ -13,13 +13,22 @@ import sys
 import time
 from typing import Optional
 
-from .monitor import Sample, evaluate, take_sample
+from .monitor import Sample, take_sample
+from .pipeline import ingest_sample
 from .store import Store
 
 log = logging.getLogger("clockwatch.sampler")
 
 
 class Sampler:
+    """Periodic/one-shot sampler.
+
+    All persistence and evaluation goes through
+    :func:`clockwatch.pipeline.ingest_sample`, the same atomic flow the web
+    page's "立即采样" endpoint uses (the web app keeps one ``Sampler`` and both
+    its background thread and the request handler call ``run_once``).
+    """
+
     def __init__(self, store: Store, threshold_ns: int):
         self.store = store
         self.threshold_ns = threshold_ns
@@ -28,24 +37,20 @@ class Sampler:
     def stop(self, *_args) -> None:
         self._stop = True
 
-    def run_once(self) -> dict:
-        sample = take_sample("live")
-        sample_id = self.store.add_sample(sample)
-        base = self.store.get_baseline()
-        baseline_sample_id = self.store.get_baseline_sample_id()
-        decision = evaluate(sample, base, self.threshold_ns)
-        self.store.add_evaluation(decision, sample_id, baseline_sample_id)
-        if decision.new_baseline is not None:
-            self.store.set_baseline(
-                decision.new_baseline, decision.reset_reason, sample_id
-            )
-        log.info("[%s] %s", decision.kind, decision.message)
-        return {
-            "sample_id": sample_id,
-            "kind": decision.kind,
-            "direction": decision.direction,
-            "message": decision.message,
-        }
+    def run_once(self, sample: Optional[Sample] = None) -> dict:
+        # ``sample`` is only injected by tests/verification drivers; production
+        # callers read the clocks themselves at the start of the ingestion.
+        if sample is None:
+            sample = take_sample("live")
+        result = ingest_sample(self.store, sample, self.threshold_ns)
+        if result.discarded:
+            log.warning("[discarded] %s", result.discard_reason)
+        else:
+            log.info("[%s] %s", result.kind, result.message)
+        payload = result.to_dict()
+        payload["current_sample"] = result.sample
+        payload["baseline_sample"] = result.baseline
+        return payload
 
     def run(self, interval_s: float) -> None:
         log.info("sampler started (interval=%.1fs, threshold=%d ns)",

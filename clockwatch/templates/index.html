@@ -33,6 +33,21 @@ button:hover { background: #8883; }
 pre { white-space: pre-wrap; word-break: break-word; font-size: .8rem;
       max-height: 340px; overflow: auto; background: #8881; padding: 10px; border-radius: 8px; }
 details > summary { cursor: pointer; font-size: .84rem; }
+.notice { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between;
+          border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
+          border: 1px solid; font-size: .9rem; }
+.notice .notice-body { min-width: 0; }
+.notice .notice-reason { margin-top: 4px; font-size: .86rem; opacity: .92; }
+.notice-discarded, .notice-insufficient { background: #ef6c0022; border-color: #ef6c0066; color: #b35400; }
+.notice-normal, .notice-baseline_reestablished { background: #2e7d3222; border-color: #2e7d3266; color: #2e7d32; }
+.notice-anomaly { background: #c6282822; border-color: #c6282866; color: #c62828; }
+.notice button.notice-close { border: none; background: transparent; font-size: 1.25rem;
+          line-height: 1; cursor: pointer; color: inherit; padding: 0 4px; }
+.evidence { margin-top: 6px; min-width: 320px; }
+.evidence .smp { border: 1px solid #8883; border-radius: 6px; padding: 6px 8px; margin: 4px 0;
+          font-size: .76rem; line-height: 1.5; }
+.evidence .smp strong { font-size: .78rem; }
+.evidence .range { font-size: .74rem; }
 </style>
 </head>
 <body>
@@ -42,6 +57,20 @@ details > summary { cursor: pointer; font-size: .84rem; }
   采样间隔 {{ '%.1f'|format(cfg.sample_interval_s) }} s ·
   判据：一次采样内前后两次 CLOCK_BOOTTIME 夹住墙钟读取，整个变化区间越过同一侧门限才报异常。
 </div>
+
+{% if notice %}
+<div class="notice notice-{{ 'discarded' if notice.discarded else notice.kind }}" id="manual-notice" role="status">
+  <div class="notice-body">
+    <strong>
+      立即采样 #{{ notice.sample_id if notice.sample_id is not none else "—" }}：
+      {% if notice.discarded %}该样本已舍弃（{{ notice.kind }}）{% else %}{{ notice.kind }}{% if notice.direction %}（{{ notice.direction }}）{% endif %}{% endif %}
+    </strong>
+    <div class="notice-reason">{{ notice.reason or notice.message }}</div>
+  </div>
+  <button type="button" class="notice-close" aria-label="关闭提示"
+          onclick="document.getElementById('manual-notice').remove()">&times;</button>
+</div>
+{% endif %}
 
 <div class="grid">
   <section class="card">
@@ -71,9 +100,10 @@ details > summary { cursor: pointer; font-size: .84rem; }
       <dt>采样宽度</dt><dd>{{ latest_json.width_ms }} ms</dd>
     </dl>
     <div class="controls" style="margin-top:12px">
-      <form method="post" action="/api/sample" onsubmit="return postJSON('/api/sample', this)">
-        <button type="submit">立即采样</button>
+      <form id="sample-form" method="post" action="/api/sample" onsubmit="return postJSON()">
+        <button type="submit" id="sample-btn">立即采样</button>
       </form>
+      <span class="sub" style="font-size:.78rem">与独立采样器共用同一套原子入库流程；若迟到旧样本被舍弃，本页顶部会说明原因。</span>
     </div>
     {% else %}
     <p>暂无采样。</p>
@@ -98,7 +128,8 @@ details > summary { cursor: pointer; font-size: .84rem; }
     <thead>
       <tr>
         <th>时间 (UTC)</th><th>结论</th><th>方向</th>
-        <th>变化区间 (ms)</th><th>基线 #</th><th>本次采样 #</th><th>说明</th>
+        <th>变化区间 (ms)</th><th>基线 #</th><th>本次采样 #</th>
+        <th>实际比较的两笔样本</th><th>说明</th>
       </tr>
     </thead>
     <tbody>
@@ -112,21 +143,91 @@ details > summary { cursor: pointer; font-size: .84rem; }
         </td>
         <td>{{ ev.baseline_id if ev.baseline_id else "—" }}</td>
         <td>{{ ev.sample_id }}</td>
+        <td>
+          {% if ev.current_sample %}
+          <details>
+            <summary>查看 #{{ ev.baseline_id or "无基线" }} × #{{ ev.sample_id }}</summary>
+            <div class="evidence">
+              <div class="smp">
+                <strong>本次样本 #{{ ev.sample_id }}</strong>（来源 {{ ev.current_sample.source }}）<br>
+                boot_id：<span class="range">{{ ev.current_sample.boot_id }}</span><br>
+                t1=<span class="range">{{ '%.3f'|format(ev.current_sample.t1_ns / 1000000) }}</span> ms ·
+                wall=<span class="range">{{ '%.3f'|format(ev.current_sample.wall_ns / 1000000) }}</span> ms ·
+                t2=<span class="range">{{ '%.3f'|format(ev.current_sample.t2_ns / 1000000) }}</span> ms<br>
+                偏移区间 <span class="range">{{ '%.3f'|format(ev.current_sample.lo_ns / 1000000) }} .. {{ '%.3f'|format(ev.current_sample.hi_ns / 1000000) }}</span> ms ·
+                宽度 <span class="range">{{ '%.3f'|format(ev.current_sample.width_ns / 1000000) }}</span> ms ·
+                墙钟 {{ ev.current_sample.wall_time_utc() }}
+              </div>
+              {% if ev.baseline_sample %}
+              <div class="smp">
+                <strong>基线样本 #{{ ev.baseline_id }}</strong>（来源 {{ ev.baseline_sample.source }}）<br>
+                boot_id：<span class="range">{{ ev.baseline_sample.boot_id }}</span><br>
+                t1=<span class="range">{{ '%.3f'|format(ev.baseline_sample.t1_ns / 1000000) }}</span> ms ·
+                wall=<span class="range">{{ '%.3f'|format(ev.baseline_sample.wall_ns / 1000000) }}</span> ms ·
+                t2=<span class="range">{{ '%.3f'|format(ev.baseline_sample.t2_ns / 1000000) }}</span> ms<br>
+                偏移区间 <span class="range">{{ '%.3f'|format(ev.baseline_sample.lo_ns / 1000000) }} .. {{ '%.3f'|format(ev.baseline_sample.hi_ns / 1000000) }}</span> ms ·
+                宽度 <span class="range">{{ '%.3f'|format(ev.baseline_sample.width_ns / 1000000) }}</span> ms ·
+                墙钟 {{ ev.baseline_sample.wall_time_utc() }}
+              </div>
+              {% else %}
+              <div class="smp">无基线样本：首次采样，本次样本即建立基线。</div>
+              {% endif %}
+            </div>
+          </details>
+          {% else %}—{% endif %}
+        </td>
         <td>{{ ev.message }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="7">暂无判定记录。</td></tr>
+      <tr><td colspan="8">暂无判定记录。</td></tr>
     {% endfor %}
     </tbody>
   </table>
 </section>
 
+{% if discards %}
+<section class="card" style="margin-top:16px">
+  <h2>舍弃的迟到样本（最新 {{ discards|length }} 条）</h2>
+  <p class="sub" style="margin:0 0 10px">同一 boot_id 下，开始读钟更早的样本晚于较新样本入库时舍弃；手动采样被舍弃的原因也会在页面顶部提示。</p>
+  <table>
+    <thead>
+      <tr><th>时间 (UTC)</th><th>boot_id</th><th>本样本 t1 (ms)</th><th>已入库的较新样本</th><th>舍弃原因</th></tr>
+    </thead>
+    <tbody>
+    {% for d in discards %}
+      <tr>
+        <td>{{ d.created_at }}</td>
+        <td class="range">{{ d.boot_id }}</td>
+        <td class="range">{{ '%.3f'|format(d.t1_ns / 1000000) }}</td>
+        <td>#{{ d.superseded_by_sample_id }}{% if d.superseded_t1_ns is not none %}（t1 {{ '%.3f'|format(d.superseded_t1_ns / 1000000) }} ms）{% endif %}</td>
+        <td>{{ d.reason }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
 <script>
-async function postJSON(url) {
-  const res = await fetch(url, {method: 'POST'});
-  const data = await res.json();
-  alert(JSON.stringify(data, null, 2));
-  location.reload();
+async function postJSON() {
+  const btn = document.getElementById('sample-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '采样中…'; }
+  try {
+    const res = await fetch('/api/sample', {method: 'POST'});
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      alert('立即采样失败：' + ((data && data.error) ? data.error : ('HTTP ' + res.status)));
+      if (btn) { btn.disabled = false; btn.textContent = '立即采样'; }
+      return false;
+    }
+    // The server stores the result (including any discard reason) in a
+    // session notice; reload the original page so the banner and tables show
+    // the last complete commit.
+    location.reload();
+  } catch (err) {
+    alert('立即采样请求失败：' + err);
+    if (btn) { btn.disabled = false; btn.textContent = '立即采样'; }
+  }
   return false;
 }
 async function replay(name) {

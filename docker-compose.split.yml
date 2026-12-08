@@ -1,0 +1,21 @@
+# Split-topology override for the clockwatch stack.
+#
+# The base docker-compose.yml runs the web service with its in-process
+# periodic sampler thread (the all-in-one default).  When the standalone
+# `sampler` service is enabled with the `split` profile, apply this override
+# so the web process only serves the page and the "立即采样" route: the two
+# sampling paths under test are then exactly
+#
+#   1. the standalone `sampler` service  (python -m clockwatch.sampler)
+#   2. the web page's "立即采样" button  (POST /api/sample)
+#
+# Both funnel through clockwatch.pipeline.ingest_sample and share the same
+# SQLite file on the clockwatch-data volume.
+#
+#   docker compose --profile split \
+#     -f docker-compose.yml -f docker-compose.split.yml \
+#     up -d --build
+services:
+  clockwatch:
+    environment:
+      CLOCKWATCH_EMBEDDED_SAMPLER: "0"

@@ -19,6 +19,10 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status==200 else 1)"
 
-# The sampler is started as a thread inside the web process; a separate
-# `sampler` service can share the same SQLite file if desired.
+# Default CMD runs the web app with an embedded periodic sampler thread.
+# For the clean split topology use docker-compose.yml +
+# docker-compose.split.yml with the `split` profile: the standalone `sampler`
+# service then owns periodic sampling and CLOCKWATCH_EMBEDDED_SAMPLER=0 keeps
+# the web process to the page and the "立即采样" route.  All paths share the
+# atomic clockwatch.pipeline.ingest_sample flow and the same SQLite file.
 CMD ["python", "-m", "clockwatch.web"]

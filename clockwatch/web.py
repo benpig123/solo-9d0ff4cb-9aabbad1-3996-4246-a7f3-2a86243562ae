@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import threading
+from datetime import datetime, timezone
 from typing import Optional
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, session
 
 from .config import Config, load_config
 from .monitor import Sample
@@ -38,9 +40,26 @@ def _sample_dict(sample: Optional[Sample]) -> Optional[dict]:
     }
 
 
+def _notice_from_result(result: dict) -> dict:
+    return {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "kind": result.get("kind"),
+        "message": result.get("message"),
+        "sample_id": result.get("sample_id"),
+        "discarded": bool(result.get("discarded")),
+        "reason": result.get("discard_reason"),
+        "direction": result.get("direction"),
+    }
+
+
 def create_app(cfg: Optional[Config] = None, start_sampler: bool = True) -> Flask:
     cfg = cfg or load_config()
     app = Flask(__name__)
+    # The one-shot "sample now" result is carried to the reloaded page via a
+    # signed session cookie.  A per-process random key is enough because the
+    # POST and the follow-up GET hit the same web process; CLOCKWATCH_SECRET_KEY
+    # can pin it for multi-process deployments.
+    app.secret_key = os.environ.get("CLOCKWATCH_SECRET_KEY") or secrets.token_hex(32)
     app.config["CLOCKWATCH_CONFIG"] = cfg
     store = Store(cfg.db_path)
     app.config["CLOCKWATCH_STORE"] = store
@@ -62,12 +81,18 @@ def create_app(cfg: Optional[Config] = None, start_sampler: bool = True) -> Flas
         baseline_id = store.get_baseline_sample_id()
         evaluations = store.recent_evaluations(limit=40)
         # Attach the two samples that frame each decision (baseline + current).
+        # The evaluation row's baseline_id is the sample the decision was
+        # actually computed against inside the atomic ingestion transaction.
         for ev in evaluations:
             ev["current_sample"] = store.get_sample(ev["sample_id"])
             ev["baseline_sample"] = (
                 store.get_sample(ev["baseline_id"]) if ev["baseline_id"] else None
             )
         latest = store.recent_samples(limit=1)
+        # The manual "立即采样" result is shown as a banner on the original
+        # page after the POST-triggered reload, including discard reasons.
+        notice = session.pop("manual_notice", None)
+        discards = store.recent_discards(limit=10)
         return render_template(
             "index.html",
             cfg=cfg,
@@ -77,12 +102,20 @@ def create_app(cfg: Optional[Config] = None, start_sampler: bool = True) -> Flas
             evaluations=evaluations,
             latest=latest[0] if latest else None,
             latest_json=_sample_dict(latest[0]) if latest else None,
+            notice=notice,
+            discards=discards,
             scenarios=sorted(SCENARIOS),
         )
 
     @app.post("/api/sample")
     def api_sample():
-        return jsonify(sampler.run_once())
+        result = sampler.run_once()
+        session["manual_notice"] = _notice_from_result(result)
+        payload = {k: v for k, v in result.items()
+                   if k not in ("current_sample", "baseline_sample")}
+        payload["current_sample"] = _sample_dict(result.get("current_sample"))
+        payload["baseline_sample"] = _sample_dict(result.get("baseline_sample"))
+        return jsonify(payload)
 
     @app.post("/api/replay/<scenario>")
     def api_replay(scenario: str):
@@ -120,7 +153,10 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config()
-    app = create_app(cfg)
+    # In the split Compose topology the standalone `sampler` service owns
+    # periodic sampling; CLOCKWATCH_EMBEDDED_SAMPLER=0 keeps this web process
+    # to the page + manual "立即采样" route.
+    app = create_app(cfg, start_sampler=cfg.embedded_sampler)
     app.run(host=cfg.host, port=cfg.port, threaded=True)
     return 0
 
