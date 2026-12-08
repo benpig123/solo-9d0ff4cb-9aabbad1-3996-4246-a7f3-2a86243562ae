@@ -1,0 +1,34 @@
+services:
+  clockwatch:
+    build: .
+    image: clockwatch:local
+    container_name: clockwatch
+    restart: unless-stopped
+    environment:
+      CLOCKWATCH_DB: /data/clockwatch.sqlite3
+      CLOCKWATCH_THRESHOLD_MS: "50"
+      CLOCKWATCH_INTERVAL_S: "10"
+    volumes:
+      - clockwatch-data:/data
+    ports:
+      - "8080:8080"
+
+  # Optional: run the sampler as its own process so it survives web restarts
+  # independently.  Enable with: docker compose --profile split up -d
+  sampler:
+    build: .
+    image: clockwatch:local
+    profiles: ["split"]
+    restart: unless-stopped
+    command: ["python", "-m", "clockwatch.sampler"]
+    environment:
+      CLOCKWATCH_DB: /data/clockwatch.sqlite3
+      CLOCKWATCH_THRESHOLD_MS: "50"
+      CLOCKWATCH_INTERVAL_S: "10"
+    volumes:
+      - clockwatch-data:/data
+    depends_on:
+      - clockwatch
+
+volumes:
+  clockwatch-data:

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>时钟偏移排查</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+       margin: 0 auto; max-width: 1180px; padding: 24px; line-height: 1.5; }
+h1 { margin: 0 0 4px; font-size: 1.5rem; }
+.sub { opacity: .65; font-size: .9rem; margin-bottom: 20px; }
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.card { border: 1px solid #8884; border-radius: 10px; padding: 16px; }
+.card h2 { font-size: 1rem; margin: 0 0 12px; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: .86rem; }
+.kv dt { opacity: .65; }
+.kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: .8rem;
+         font-weight: 600; }
+.ok, .normal, .baseline_reestablished { background: #2e7d3233; color: #2e7d32; }
+.anomaly { background: #c6282833; color: #c62828; }
+.insufficient { background: #ef6c0033; color: #e65100; }
+table { border-collapse: collapse; width: 100%; font-size: .84rem;
+        font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #8883; }
+th { font-weight: 600; opacity: .7; }
+.range { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #8886;
+         background: #8881; cursor: pointer; }
+button:hover { background: #8883; }
+pre { white-space: pre-wrap; word-break: break-word; font-size: .8rem;
+      max-height: 340px; overflow: auto; background: #8881; padding: 10px; border-radius: 8px; }
+details > summary { cursor: pointer; font-size: .84rem; }
+</style>
+</head>
+<body>
+<h1>时钟偏移排查</h1>
+<div class="sub">
+  门限 ±{{ '%.1f'|format(cfg.threshold_ms) }} ms ·
+  采样间隔 {{ '%.1f'|format(cfg.sample_interval_s) }} s ·
+  判据：一次采样内前后两次 CLOCK_BOOTTIME 夹住墙钟读取，整个变化区间越过同一侧门限才报异常。
+</div>
+
+<div class="grid">
+  <section class="card">
+    <h2>当前基线</h2>
+    {% if baseline_json %}
+    <dl class="kv">
+      <dt>来源</dt><dd>{{ baseline_json.source }}</dd>
+      <dt>采样 #</dt><dd>{{ baseline_id or "—" }}</dd>
+      <dt>墙钟 (UTC)</dt><dd>{{ baseline_json.wall_utc }}</dd>
+      <dt>偏移区间</dt><dd class="range">{{ baseline_json.lo_ms }} ≤ offset ≤ {{ baseline_json.hi_ms }} ms</dd>
+      <dt>采样宽度</dt><dd>{{ baseline_json.width_ms }} ms</dd>
+      <dt>boot_id</dt><dd class="range">{{ baseline_json.boot_id }}</dd>
+    </dl>
+    {% else %}
+    <p>尚无基线，等待首次采样。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>最近一次采样</h2>
+    {% if latest_json %}
+    <dl class="kv">
+      <dt>采样 #</dt><dd>{{ latest_json.id }}</dd>
+      <dt>来源</dt><dd>{{ latest_json.source }}</dd>
+      <dt>墙钟 (UTC)</dt><dd>{{ latest_json.wall_utc }}</dd>
+      <dt>偏移区间</dt><dd class="range">{{ latest_json.lo_ms }} ≤ offset ≤ {{ latest_json.hi_ms }} ms</dd>
+      <dt>采样宽度</dt><dd>{{ latest_json.width_ms }} ms</dd>
+    </dl>
+    <div class="controls" style="margin-top:12px">
+      <form method="post" action="/api/sample" onsubmit="return postJSON('/api/sample', this)">
+        <button type="submit">立即采样</button>
+      </form>
+    </div>
+    {% else %}
+    <p>暂无采样。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>回放样例</h2>
+    <p class="sub" style="margin:0 0 10px">回放只读实时基线做对比，不写入数据库。</p>
+    <div class="controls">
+      {% for s in scenarios %}
+      <button onclick="replay('{{ s }}')">{{ s }}</button>
+      {% endfor %}
+    </div>
+    <pre id="replay-out" hidden></pre>
+  </section>
+</div>
+
+<section class="card" style="margin-top:16px">
+  <h2>判定记录（最新 {{ evaluations|length }} 条）</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>时间 (UTC)</th><th>结论</th><th>方向</th>
+        <th>变化区间 (ms)</th><th>基线 #</th><th>本次采样 #</th><th>说明</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for ev in evaluations %}
+      <tr>
+        <td>{{ ev.created_at }}</td>
+        <td><span class="badge {{ ev.kind }}">{{ ev.kind }}</span></td>
+        <td>{{ ev.direction or "—" }}</td>
+        <td class="range">
+          {% if ev.change_lo_ns is not none %}{{ '%.3f'|format(ev.change_lo_ns / 1000000) }} .. {{ '%.3f'|format(ev.change_hi_ns / 1000000) }}{% else %}—{% endif %}
+        </td>
+        <td>{{ ev.baseline_id if ev.baseline_id else "—" }}</td>
+        <td>{{ ev.sample_id }}</td>
+        <td>{{ ev.message }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7">暂无判定记录。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<script>
+async function postJSON(url) {
+  const res = await fetch(url, {method: 'POST'});
+  const data = await res.json();
+  alert(JSON.stringify(data, null, 2));
+  location.reload();
+  return false;
+}
+async function replay(name) {
+  const out = document.getElementById('replay-out');
+  out.hidden = false;
+  out.textContent = '回放中…';
+  const res = await fetch('/api/replay/' + name, {method: 'POST'});
+  const data = await res.json();
+  out.textContent = JSON.stringify(data, null, 2);
+}
+</script>
+</body>
+</html>
